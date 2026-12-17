@@ -81,6 +81,11 @@ def _trpc(proc: str, inp: dict):
                 payload = json.load(resp)
             return payload["result"]["data"]
         except (urllib.error.URLError, KeyError, json.JSONDecodeError) as err:  # noqa: PERF203
+            if isinstance(err, urllib.error.HTTPError) and err.code in (401, 403):
+                raise RuntimeError(
+                    f"tRPC {proc}: HTTP {err.code} access denied. "
+                    "Verify authorized provider access before retrying."
+                ) from None
             last_err = err
             if attempt < _RETRIES - 1:
                 time.sleep(_RETRY_WAIT * (attempt + 1))
@@ -90,12 +95,21 @@ def _trpc(proc: str, inp: dict):
 def _paginate(proc: str, base_input: dict) -> list:
     """Pull a paginated database.* procedure ({pageData, pageCount}) across all pages."""
     rows: list = []
-    first = _trpc(proc, {**base_input, "page": 1})
-    page_count = int(first.get("pageCount", 1) or 1)
-    rows.extend(first.get("pageData", []) or [])
-    for page in range(2, page_count + 1):
+    page = page_count = 1
+    while page <= page_count:
         data = _trpc(proc, {**base_input, "page": page})
-        rows.extend(data.get("pageData", []) or [])
+        batch = data.get("pageData") if isinstance(data, dict) else None
+        if not isinstance(batch, list) or not batch:
+            raise RuntimeError(f"{proc}: missing or empty page {page}")
+        try:
+            count = int(data.get("pageCount", page_count))
+        except (ValueError, TypeError) as err:
+            raise RuntimeError(f"{proc}: invalid page count on page {page}") from err
+        if count < 1 or (page > 1 and count != page_count):
+            raise RuntimeError(f"{proc}: inconsistent page count on page {page}")
+        page_count = count
+        rows.extend(batch)
+        page += 1
     return rows
 
 
@@ -138,7 +152,7 @@ def pull_item(item_id: str) -> dict:
     return _trpc("database.getItem", {"language": LANG, "id": item_id})
 
 
-def pull_weapon_passives_live(items: list, progress: bool = True) -> list:
+def pull_weapon_passives_live(items: list, progress: bool = True, *, strict: bool = False) -> list:
     """Feed #5 live pull: fetch each weapon's item detail and extract its non-null passive
     token. Shared by ``--dump --passives`` and ``--report --passives`` (slow: one getItem
     per weapon -> ~hundreds of calls). Returns [{"name", "weapon"}] (see extract_weapon_passives)."""
@@ -148,11 +162,17 @@ def pull_weapon_passives_live(items: list, progress: bool = True) -> list:
     details: dict = {}
     for i, it in enumerate(items or [], 1):
         iid = str(it.get("id") or "")
-        if not iid:
+        if not iid.strip():
+            if strict:
+                raise RuntimeError("Missing item ID in requested detail feed")
             continue
         try:
             details[iid] = pull_item(iid)
+            if strict and not isinstance(details[iid], dict):
+                raise RuntimeError("Missing or invalid item detail")
         except RuntimeError as err:
+            if strict:
+                raise
             print(f"    [warn] getItem {iid}: {err}")
         if progress and i % 50 == 0:
             print(f"    {i}/{total}")
@@ -596,7 +616,7 @@ def _is_junk_boss_name(name: str) -> bool:
     return bool(_JUNK_UINAME_RE.search(name) or _JUNK_KEY_RE.match(name))
 
 
-def derive_known_bosses_map(target_assignments: dict) -> dict:
+def derive_known_bosses_map(target_assignments: dict, *, cached_categories=None) -> dict:
     """Derive the {normalized_name: category} map for KNOWN_BOSSES in index.js.
 
     Hydration source: LIVE questlog pull for mainCategory "boss" + "boss-world".
@@ -629,12 +649,12 @@ def derive_known_bosses_map(target_assignments: dict) -> dict:
     junk_count = 0
 
     for ql_cat in _QUESTLOG_BOSS_CATS:
-        print(f"  Pulling questlog NPC feed for mainCategory='{ql_cat}'...")
-        try:
-            rows = pull_npcs(ql_cat)
-        except RuntimeError as err:
-            print(f"  [warn] pull_npcs('{ql_cat}') failed: {err} — skipping this category")
-            rows = []
+        print(f"  Reading NPC feed for mainCategory='{ql_cat}'...")
+        rows = (pull_npcs(ql_cat) if cached_categories is None
+                else cached_categories.get(ql_cat))
+        if not isinstance(rows, list):
+            raise RuntimeError(f"Missing or invalid NPC category {ql_cat}")
+        usable = False
         print(f"  Got {len(rows)} rows for '{ql_cat}'")
         for row in rows:
             name = str(row.get("name") or "").strip()
@@ -655,6 +675,9 @@ def derive_known_bosses_map(target_assignments: dict) -> dict:
                 label = curated.get(key, "boss")
             # Last-write wins on collision across categories (boss-world wins over boss)
             out[key] = label
+            usable = True
+        if not usable:
+            raise RuntimeError(f"No usable records in NPC category {ql_cat}")
 
     if junk_count:
         print(f"  Filtered {junk_count} junk key(s) total (un-localized DB keys)")
@@ -754,23 +777,11 @@ def rewrite_index_js_known_bosses(index_js_path: Path, boss_map: dict, dry_run: 
     return True
 
 
-def regenerate_dungeons_json(dungeons_path: Path, dry_run: bool = False) -> bool:
-    """Pull the questlog dungeons feed and regenerate dungeons.json.
-
-    The existing dungeons.json groups dungeon names by type string (e.g. "Co-op Dungeon",
-    "Raid", "Field Boss"). The questlog feed carries a `type` field on each dungeon row.
-
-    Returns True if a write was performed (or would be, under dry_run).
-    On network failure, prints a warning and returns False (leaves existing file untouched).
-    """
-    try:
-        print("  Pulling questlog dungeons feed...")
+def _collect_dungeons(rows=None) -> dict:
+    """Prepare the full feed before any refresh output is written."""
+    if rows is None:
         rows = pull_dungeons()
-        print(f"  Got {len(rows)} dungeon rows from questlog")
-    except RuntimeError as err:
-        print(f"  [warn] Dungeons feed unreachable: {err}")
-        print("  Leaving existing dungeons.json untouched.")
-        return False
+    print(f"  Got {len(rows)} dungeon rows")
 
     # Group by type
     grouped: dict = {}
@@ -784,7 +795,14 @@ def regenerate_dungeons_json(dungeons_path: Path, dry_run: bool = False) -> bool
             grouped[dtype].append(name)
 
     # Sort each group; sort groups by key
-    out = {k: sorted(v) for k, v in sorted(grouped.items())}
+    if not grouped:
+        raise RuntimeError("No usable records in dungeon feed")
+    return {k: sorted(v) for k, v in sorted(grouped.items())}
+
+
+def regenerate_dungeons_json(dungeons_path: Path, dry_run: bool = False, *, prepared=None) -> bool:
+    """Write the grouped feed, optionally using data already validated for this refresh."""
+    out = _collect_dungeons() if prepared is None else prepared
 
     if dry_run:
         print(f"  [dry-run] Would write {dungeons_path} ({sum(len(v) for v in out.values())} dungeons)")
@@ -986,10 +1004,23 @@ def _regenerate(cache_dir: Path | None, with_passives: bool, dry_run: bool) -> i
     When `dry_run` is True, prints what would change but writes nothing.
     """
     # --- load feeds ---
+    categories = dungeon_rows = None
     if cache_dir is not None:
         print(f"Loading feeds from cache: {cache_dir}")
         try:
+            if with_passives and not (cache_dir / "weapon_passives.json").is_file():
+                raise RuntimeError("Requested weapon_passives.json missing from cache")
             sets, traits, specs, passives = _load_feeds_from_cache(cache_dir, with_passives)
+            if with_passives and not isinstance(passives, list):
+                raise RuntimeError("Invalid cached detail feed")
+            if not all(isinstance(feed, list) for feed in (sets, traits, specs)):
+                raise RuntimeError("Invalid cached skill feed")
+            categories = _load_json(cache_dir / "npcs_by_category.json")
+            dungeon_rows = _load_json(cache_dir / "dungeons.json")
+            if not isinstance(categories, dict) or not isinstance(dungeon_rows, list):
+                raise RuntimeError("Invalid cached category or dungeon feed")
+        except (json.JSONDecodeError, UnicodeDecodeError) as err:
+            raise RuntimeError("Invalid cached JSON. Check the saved dump.") from err
         except FileNotFoundError as err:
             print(f"ERROR: cache missing a required file: {err}", file=sys.stderr)
             return 1
@@ -1004,12 +1035,17 @@ def _regenerate(cache_dir: Path | None, with_passives: bool, dry_run: bool) -> i
         passives = None
         if with_passives:
             items = pull_weapon_items()
-            passives = pull_weapon_passives_live(items)
+            if not items:
+                raise RuntimeError("Item feed is empty")
+            passives = pull_weapon_passives_live(items, strict=True)
         print(f"  skill_sets: {len(sets)}, skill_traits: {len(traits)}, "
               f"weapon_specs: {len(specs)}"
               + (f", passives: {len(passives)}" if passives else " (no passives)"))
 
     # --- extract ---
+    for name, rows in (("sets", sets), ("traits", traits), ("specializations", specs)):
+        if not rows or not any(normalize_token(row.get("name")) for row in rows):
+            raise RuntimeError(f"No named records in {name} feed")
     extracted = extract_skill_weapons(sets, traits, specs, passives)
     print(f"  extracted {len(extracted)} skill->weapon tokens")
 
@@ -1041,23 +1077,25 @@ def _regenerate(cache_dir: Path | None, with_passives: bool, dry_run: bool) -> i
     print(f"  {'TOTAL':<12} {total_before:>4} -> {total_after:>4}  "
           f"({'+' if total_after >= total_before else ''}{total_after - total_before})")
 
+    # Fetch the remaining live inputs once, before touching any published files.
+    # --- G4: KNOWN_BOSSES sentinel rewrite ---
+    print("\n=== G4: KNOWN_BOSSES + dungeons.json ===")
+    try:
+        target_assignments = _load_json(TARGET_ASSIGNMENTS_PATH)
+    except (FileNotFoundError, json.JSONDecodeError) as err:
+        print(f"  [warn] Could not load {TARGET_ASSIGNMENTS_PATH}: {err}")
+        target_assignments = {}
+
+    boss_map = derive_known_bosses_map(target_assignments, cached_categories=categories)
+    print(f"  Derived {len(boss_map)} KNOWN_BOSSES entries from questlog boss+boss-world "
+          f"(curated overlap from {TARGET_ASSIGNMENTS_PATH.name})")
+    dungeons = _collect_dungeons(dungeon_rows)
     if dry_run:
         print("\n[dry-run] No files written.")
         print(f"  Would write: {SKILLS_CANONICAL_PATH}")
         print(f"  Would write: {WEAPON_CONFIG_PATH}")
-        # G4 dry-run output is handled inside rewrite_index_js_known_bosses /
-        # regenerate_dungeons_json — fall through to G4 block which checks dry_run itself.
-        # Early return here would skip G4 dry-run reporting, so we continue instead.
-        # (The G4 functions print "[dry-run] Would write ..." and return without writing.)
-        try:
-            target_assignments_dry = _load_json(TARGET_ASSIGNMENTS_PATH)
-        except (FileNotFoundError, json.JSONDecodeError):
-            target_assignments_dry = {}
-        boss_map_dry = derive_known_bosses_map(target_assignments_dry)
-        print(f"  KNOWN_BOSSES: {len(boss_map_dry)} entries from questlog boss+boss-world "
-              f"(curated overlap from {TARGET_ASSIGNMENTS_PATH.name})")
-        rewrite_index_js_known_bosses(INDEX_JS_PATH, boss_map_dry, dry_run=True)
-        regenerate_dungeons_json(DUNGEONS_JSON_PATH, dry_run=True)
+        rewrite_index_js_known_bosses(INDEX_JS_PATH, boss_map, dry_run=True)
+        regenerate_dungeons_json(DUNGEONS_JSON_PATH, dry_run=True, prepared=dungeons)
         return 0
 
     # --- write canonical ---
@@ -1070,21 +1108,10 @@ def _regenerate(cache_dir: Path | None, with_passives: bool, dry_run: bool) -> i
     write_weapon_config(weapon_cfg, WEAPON_CONFIG_PATH)
     print(f"Wrote {WEAPON_CONFIG_PATH}  ({len(new_assignments)} skillAssignments)")
 
-    # --- G4: KNOWN_BOSSES sentinel rewrite ---
-    print("\n=== G4: KNOWN_BOSSES + dungeons.json ===")
-    try:
-        target_assignments = _load_json(TARGET_ASSIGNMENTS_PATH)
-    except (FileNotFoundError, json.JSONDecodeError) as err:
-        print(f"  [warn] Could not load {TARGET_ASSIGNMENTS_PATH}: {err}")
-        target_assignments = {}
-
-    boss_map = derive_known_bosses_map(target_assignments)
-    print(f"  Derived {len(boss_map)} KNOWN_BOSSES entries from questlog boss+boss-world "
-          f"(curated overlap from {TARGET_ASSIGNMENTS_PATH.name})")
     rewrite_index_js_known_bosses(INDEX_JS_PATH, boss_map, dry_run=dry_run)
 
     # --- G4: regenerate dungeons.json ---
-    regenerate_dungeons_json(DUNGEONS_JSON_PATH, dry_run=dry_run)
+    regenerate_dungeons_json(DUNGEONS_JSON_PATH, dry_run=dry_run, prepared=dungeons)
 
     print("\nDone. G3 + G4 complete. Run pytest to verify.")
     return 0
@@ -1116,6 +1143,8 @@ def main(argv=None) -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="with --regenerate: show what would change, write nothing")
     args = parser.parse_args(argv)
+    if args.cache is not None and not args.regenerate:
+        parser.error("--cache requires --regenerate")
     try:
         if args.counts:
             return _counts()
