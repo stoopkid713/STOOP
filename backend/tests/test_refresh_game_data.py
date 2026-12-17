@@ -2,8 +2,7 @@
 
 Covers token normalization, the questlog->meter weapon-slug map, the multi-feed
 skill->weapon extractor (recipe doc S7), and the G3 canonical/derive functions.
-The tRPC pull layer is intentionally NOT exercised here (it hits questlog live) --
-it's verified at the gate with `--counts`.
+HTTP responses and feed records are simulated. Live access belongs in --counts.
 """
 from __future__ import annotations
 
@@ -12,9 +11,171 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import refresh_game_data as rgd  # noqa: E402
+
+
+# Exercise the transport only with urlopen replaced. Other tests keep conftest's block.
+_request = rgd._trpc
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_access_denied_is_fatal_without_retries(monkeypatch, code):
+    from urllib.error import HTTPError
+
+    calls = []
+
+    def denied(request, **kwargs):
+        calls.append(request)
+        raise HTTPError(request.full_url, code, "private provider response", {}, None)
+
+    monkeypatch.setattr(rgd.urllib.request, "urlopen", denied)
+    monkeypatch.setattr(rgd.time, "sleep", lambda _: None)
+    with pytest.raises(RuntimeError) as error:
+        _request("sample.feed", {})
+    diagnostic = str(error.value)
+    assert len(calls) == 1
+    assert f"HTTP {code}" in diagnostic and "sample.feed" in diagnostic
+    assert "private provider response" not in diagnostic
+
+
+def test_transient_error_still_retries(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+
+    calls = []
+
+    def temporary(request, **kwargs):
+        calls.append(request)
+        if len(calls) == 1:
+            raise HTTPError(request.full_url, 503, "unavailable", {}, None)
+        return io.BytesIO(b'{"result":{"data":[1]}}')
+
+    monkeypatch.setattr(rgd.urllib.request, "urlopen", temporary)
+    monkeypatch.setattr(rgd.time, "sleep", lambda _: None)
+    assert _request("sample.feed", {}) == [1]
+    assert len(calls) == 2
+
+
+def _refresh_fixture(monkeypatch, tmp_path):
+    for name in ("SKILLS_CANONICAL_PATH", "WEAPON_CONFIG_PATH", "DUNGEONS_JSON_PATH",
+                 "INDEX_JS_PATH", "TARGET_ASSIGNMENTS_PATH"):
+        path = tmp_path / name
+        path.write_text("{}", encoding="utf-8")
+        monkeypatch.setattr(rgd, name, path)
+    rgd.INDEX_JS_PATH.write_text(
+        rgd._SENTINEL_START + "\nold\n" + rgd._SENTINEL_END + "\n", encoding="utf-8")
+    monkeypatch.setattr(rgd, "DEFAULT_OVERLAY", {})
+    for feed in ("pull_skill_sets", "pull_skill_traits", "pull_weapon_specializations"):
+        monkeypatch.setattr(rgd, feed, lambda: [{"name": "sample"}])
+    monkeypatch.setattr(rgd, "pull_npcs", lambda category: [{"name": "sample " + category}])
+    monkeypatch.setattr(rgd, "pull_dungeons", lambda: [{"type": "group", "name": "sample"}])
+    return {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+
+@pytest.mark.parametrize("failure", [
+    "late", "category", "empty", "invalid", "skills", "blank", "detail", "missing_id", "null_detail",
+])
+def test_failed_refresh_preserves_previous_files(monkeypatch, tmp_path, failure):
+    original = _refresh_fixture(monkeypatch, tmp_path)
+
+    def denied(*args):
+        raise RuntimeError("HTTP 403")
+
+    args = ["--regenerate"]
+    if failure == "late":
+        monkeypatch.setattr(rgd, "pull_dungeons", denied)
+    elif failure == "category":
+        monkeypatch.setattr(rgd, "pull_npcs", lambda cat: denied() if cat == "boss-world"
+                            else [{"name": "sample"}])
+    elif failure == "empty":
+        monkeypatch.setattr(rgd, "pull_npcs", lambda cat: [])
+    elif failure == "invalid":
+        monkeypatch.setattr(rgd, "pull_dungeons", lambda: [{"type": "missing-name"}])
+    elif failure == "skills":
+        monkeypatch.setattr(rgd, "pull_skill_traits", lambda: [])
+    elif failure == "blank":
+        monkeypatch.setattr(rgd, "pull_skill_sets", lambda: [{"name": "    "}])
+    else:
+        args.append("--passives")
+        item = {} if failure == "missing_id" else {"id": "sample"}
+        monkeypatch.setattr(rgd, "pull_weapon_items", lambda: [item])
+        monkeypatch.setattr(rgd, "pull_item", (lambda _: None) if failure == "null_detail" else denied)
+
+    status = rgd.main(args)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+    assert status == 1
+    assert rgd.main(args + ["--dry-run"]) == 1
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+
+
+def test_successful_refresh_and_dry_run(monkeypatch, tmp_path):
+    original = _refresh_fixture(monkeypatch, tmp_path)
+    assert rgd.main(["--regenerate", "--dry-run"]) == 0
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == original
+    assert rgd.main(["--regenerate"]) == 0
+    assert json.loads(rgd.DUNGEONS_JSON_PATH.read_bytes()) == {"group": ["sample"]}
+    assert json.loads(rgd.SKILLS_CANONICAL_PATH.read_bytes())["entries"] == {"sample": "other"}
+    assert json.loads(rgd.WEAPON_CONFIG_PATH.read_bytes())["skillAssignments"] == {"sample": "other"}
+    assert "old" not in rgd.INDEX_JS_PATH.read_text(encoding="utf-8")
+    assert rgd.TARGET_ASSIGNMENTS_PATH.read_bytes() == original[rgd.TARGET_ASSIGNMENTS_PATH]
+
+
+def test_detail_without_passives_is_valid(monkeypatch):
+    monkeypatch.setattr(rgd, "pull_item", lambda _: {"passives": None})
+    assert rgd.pull_weapon_passives_live([{"id": "sample"}], strict=True) == []
+
+
+@pytest.mark.parametrize("second", [{}, {"pageData": []}, {"pageData": [{}], "pageCount": 1}])
+def test_truncated_pagination_rejected(monkeypatch, second):
+    pages = [{"pageData": [{"name": "first"}], "pageCount": 2}, second]
+    monkeypatch.setattr(rgd, "_trpc", lambda proc, args: pages[args["page"] - 1])
+    with pytest.raises(RuntimeError, match="page 2"):
+        rgd._paginate("sample.feed", {})
+
+
+def test_complete_pagination(monkeypatch):
+    def fetch(proc, args):
+        return {"pageCount": 2, "pageData": [{"page": args["page"]}]}
+
+    monkeypatch.setattr(rgd, "_trpc", fetch)
+    assert rgd._paginate("sample.feed", {}) == [{"page": 1}, {"page": 2}]
+
+
+def test_cache_requires_complete_dump_and_never_pulls(monkeypatch, tmp_path):
+    _refresh_fixture(monkeypatch, tmp_path)
+
+    def offline(*args):
+        pytest.fail("Unexpected live request during cached refresh")
+
+    for name in ("pull_skill_sets", "pull_skill_traits", "pull_weapon_specializations",
+                 "pull_npcs", "pull_dungeons", "pull_weapon_items", "pull_item"):
+        monkeypatch.setattr(rgd, name, offline)
+    for name in ("skill_sets", "skill_traits", "weapon_specializations"):
+        (tmp_path / (name + ".json")).write_text('[{"name": "cached"}]', encoding="utf-8")
+    args = ["--regenerate", "--cache", str(tmp_path)]
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert rgd.main(args) == 1
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+    groups = {category: [{"name": category}] for category in rgd._QUESTLOG_BOSS_CATS}
+    (tmp_path / "npcs_by_category.json").write_text(json.dumps(groups), encoding="utf-8")
+    (tmp_path / "dungeons.json").write_text('[{"type":"group","name":"entry"}]', encoding="utf-8")
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert rgd.main(args + ["--passives"]) == 1
+    for content in ("null", "{"):
+        (tmp_path / "weapon_passives.json").write_text(content, encoding="utf-8")
+        assert rgd.main(args + ["--passives"]) == 1
+    (tmp_path / "weapon_passives.json").write_text("[]", encoding="utf-8")
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    assert rgd.main(args + ["--dry-run"]) == 0
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+    assert rgd.main(args) == 0
+    assert json.loads(rgd.DUNGEONS_JSON_PATH.read_bytes()) == {"group": ["entry"]}
+    assert "cached" in json.loads(rgd.SKILLS_CANONICAL_PATH.read_bytes())["entries"]
+
 
 
 # --- normalize_token -----------------------------------------------------------------------
